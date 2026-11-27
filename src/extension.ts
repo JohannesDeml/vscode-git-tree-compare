@@ -205,6 +205,7 @@ export function activate(context: ExtensionContext) {
             {
                 treeDataProvider: provider,
                 canSelectMany: true,
+                dragAndDropController: provider,
             }
         );
 

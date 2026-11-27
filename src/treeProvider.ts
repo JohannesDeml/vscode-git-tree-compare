@@ -8,7 +8,9 @@ import { TreeDataProvider, TreeItem, TreeItemCollapsibleState,
          QuickPickItem, ProgressLocation, Memento, OutputChannel,
          workspace, commands, window, env, WorkspaceFoldersChangeEvent, TreeView, ThemeIcon, TreeItemCheckboxState, TreeCheckboxChangeEvent, authentication, TextEditor, RelativePattern,
          TabInputTextDiff, Range, TextEditorRevealType,
-         FileDecorationProvider, FileDecoration, ProviderResult, ThemeColor, ConfigurationChangeEvent } from 'vscode'
+         FileDecorationProvider, FileDecoration, ProviderResult, ThemeColor, ConfigurationChangeEvent,
+         TreeDragAndDropController, DataTransfer, DataTransferItem, CancellationToken,
+         FileSystemProvider, FileSystemError, FileStat, FileType, FileChangeEvent } from 'vscode'
 import { NAMESPACE } from './constants'
 import { Repository, Git } from './git/git'
 import { Ref, RefType } from './git/api/git'
@@ -648,7 +650,7 @@ class ChangeWorktreeItem implements RepositoryPickItem {
 
 type FolderAbsPath = string;
 
-export class GitTreeCompareProvider implements TreeDataProvider<Element>, Disposable, IComparisonHost, ComparisonHost {
+export class GitTreeCompareProvider implements TreeDataProvider<Element>, TreeDragAndDropController<Element>, Disposable, IComparisonHost, ComparisonHost {
 
     // Events
     private _onDidChangeTreeData = new EventEmitter<Element | void>();
@@ -1100,6 +1102,10 @@ export class GitTreeCompareProvider implements TreeDataProvider<Element>, Dispos
         this.disposables.push(workspace.onDidChangeConfiguration(this.handleConfigChange, this));
         this.disposables.push(workspace.onDidChangeWorkspaceFolders(this.handleWorkspaceFoldersChanged, this));
         this.disposables.push(window.registerFileDecorationProvider(new GitTreeCompareFileDecorationProvider()));
+        // VS Code only puts a tree item's resourceUri into the drag data (which the
+        // terminal reads to insert the path) if a file system provider exists for its scheme.
+        this.disposables.push(workspace.registerFileSystemProvider(TREE_RESOURCE_SCHEME, new GitTreeCompareFileSystemProvider(),
+            { isCaseSensitive: process.platform === 'linux', isReadonly: true }));
         this.renameBanner = new RenameBanner();
         this.disposables.push(this.renameBanner);
         this.disposables.push(this.gitApi.onDidOpenRepository(this.handleRepositoryOpened, this));
@@ -3094,6 +3100,23 @@ export class GitTreeCompareProvider implements TreeDataProvider<Element>, Dispos
         this.fireTreeDataChange();
     }
 
+    // Drag files/folders out of the tree (e.g. into a terminal or editor), like the Explorer.
+    // The terminal reads the items' resourceUri. Declaring 'text/uri-list' here would make
+    // VS Code blank out that data, so the uri-list from handleDrag is only used by editor drops.
+    readonly dragMimeTypes: string[] = [];
+    readonly dropMimeTypes: string[] = [];
+
+    handleDrag(source: readonly Element[], dataTransfer: DataTransfer, _token: CancellationToken): void {
+        const uris = source
+            .filter((e): e is FileSystemElement => e instanceof FileElement || e instanceof FolderElement)
+            // Deleted files no longer exist on disk.
+            .filter(e => !(e instanceof FileElement && e.status === 'D'))
+            .map(e => Uri.file(e.dstAbsPath).toString());
+        if (uris.length > 0) {
+            dataTransfer.set('text/uri-list', new DataTransferItem(uris.join('\r\n')));
+        }
+    }
+
     async copyPath(fileEntry: FileElement) {
         const resolved = this.resolveFile(fileEntry);
         if (!resolved) {
@@ -3278,6 +3301,61 @@ function formatDiffStats(stats: IDiffStats): string {
     return parts.join(' ');
 }
 
+/**
+ * Read-only view of the real file system under the tree's resource URI scheme.
+ * It exists so that VS Code accepts tree items as dragged resources.
+ */
+class GitTreeCompareFileSystemProvider implements FileSystemProvider {
+    readonly onDidChangeFile = new EventEmitter<FileChangeEvent[]>().event;
+
+    watch(): Disposable {
+        return new Disposable(() => {});
+    }
+
+    stat(uri: Uri): FileStat {
+        const stats = this.wrap(uri, () => fs.statSync(uri.fsPath));
+        return {
+            type: stats.isDirectory() ? FileType.Directory : FileType.File,
+            ctime: stats.ctimeMs,
+            mtime: stats.mtimeMs,
+            size: stats.size,
+        };
+    }
+
+    readDirectory(uri: Uri): [string, FileType][] {
+        return this.wrap(uri, () => fs.readdirSync(uri.fsPath, { withFileTypes: true }))
+            .map(entry => [entry.name, entry.isDirectory() ? FileType.Directory : FileType.File]);
+    }
+
+    readFile(uri: Uri): Uint8Array {
+        return this.wrap(uri, () => fs.readFileSync(uri.fsPath));
+    }
+
+    createDirectory(uri: Uri): void {
+        throw FileSystemError.NoPermissions(uri);
+    }
+
+    writeFile(uri: Uri): void {
+        throw FileSystemError.NoPermissions(uri);
+    }
+
+    delete(uri: Uri): void {
+        throw FileSystemError.NoPermissions(uri);
+    }
+
+    rename(uri: Uri): void {
+        throw FileSystemError.NoPermissions(uri);
+    }
+
+    private wrap<T>(uri: Uri, fn: () => T): T {
+        try {
+            return fn();
+        } catch {
+            throw FileSystemError.FileNotFound(uri);
+        }
+    }
+}
+
 class GitTreeCompareFileDecorationProvider implements FileDecorationProvider {
     provideFileDecoration(uri: Uri): ProviderResult<FileDecoration> {
         if (uri.scheme !== TREE_RESOURCE_SCHEME || !isStatusCode(uri.query)) {
@@ -3323,6 +3401,9 @@ function toTreeItem(element: Element, openChangesOnSelect: boolean, iconsMinimal
             item.resourceUri = toTreeResourceUri(element.dstAbsPath, element.status, element.isPureRename);
             item.iconPath = ThemeIcon.File;
         } else {
+            // Without a status the URI gets no decoration; it is only there so that
+            // dragging the item into a terminal inserts its path.
+            item.resourceUri = toTreeResourceUri(element.dstAbsPath);
             item.iconPath = path.join(gitIconRoot, toIconName(element.status) + '.svg');
         }
         if (checkboxState !== undefined) {
@@ -3343,8 +3424,8 @@ function toTreeItem(element: Element, openChangesOnSelect: boolean, iconsMinimal
         item.contextValue = 'root';
         item.id = getElementId(element);
         if (!iconsMinimal) {
+            item.resourceUri = toTreeResourceUri(element.dstAbsPath);
             if (iconStyle === 'fileTheme') {
-                item.resourceUri = toTreeResourceUri(element.dstAbsPath);
                 item.iconPath = ThemeIcon.Folder;
             } else {
                 item.iconPath = new ThemeIcon('folder-opened');
@@ -3375,8 +3456,8 @@ function toTreeItem(element: Element, openChangesOnSelect: boolean, iconsMinimal
             item.checkboxState = checkboxState;
         }
         if (!iconsMinimal) {
+            item.resourceUri = toTreeResourceUri(element.dstAbsPath);
             if (iconStyle === 'fileTheme') {
-                item.resourceUri = toTreeResourceUri(element.dstAbsPath);
                 item.iconPath = ThemeIcon.Folder;
             } else {
                 item.iconPath = new ThemeIcon('folder-opened');
